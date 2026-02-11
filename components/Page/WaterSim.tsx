@@ -23,7 +23,8 @@ import {
     sin,
     cos,
     uv,
-    instanceIndex
+    instanceIndex,
+    smoothstep
 } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
@@ -59,6 +60,49 @@ const WaterSim = () => {
 
   useEffect(() => {
     if (!mountRef.current) return;
+
+    // --- JS Noise implementations for CPU-side calculations ---
+    const hashJsVec2 = (p: {x: number, y: number}) => {
+        let dot = p.x * 12.9898 + p.y * 78.233;
+        let x = Math.sin(dot) * 43758.5453;
+        return x - Math.floor(x);
+    };
+    const mixJs = (a: number, b: number, t: number) => a * (1.0 - t) + b * t;
+    const noiseJsVec2 = (p: {x: number, y: number}) => {
+        let i = { x: Math.floor(p.x), y: Math.floor(p.y) };
+        let f = { x: p.x - i.x, y: p.y - i.y };
+        let u = { x: f.x * f.x * (3.0 - 2.0 * f.x), y: f.y * f.y * (3.0 - 2.0 * f.y) };
+        return mixJs(
+            mixJs(hashJsVec2({x: i.x, y: i.y}), hashJsVec2({x: i.x + 1.0, y: i.y}), u.x),
+            mixJs(hashJsVec2({x: i.x, y: i.y + 1.0}), hashJsVec2({x: i.x + 1.0, y: i.y + 1.0}), u.x),
+            u.y
+        );
+    };
+    const fbmJsVec2 = (p: {x: number, y: number}, octaves = 3) => {
+        let v = 0.0;
+        let amp = 0.5;
+        let p_mut = { x: p.x, y: p.y };
+        for (let i = 0; i < octaves; i++) {
+            v += noiseJsVec2(p_mut) * amp;
+            p_mut.x *= 2.0;
+            p_mut.y *= 2.0;
+            amp *= 0.5;
+        }
+        return v;
+    };
+    const getWaveHeightJs = (pos: {x: number, y: number}, time: number) => {
+        const t_wave1 = { x: time * 0.06, y: time * 0.03 };
+        const p_wave1 = { x: pos.x * 0.1 + t_wave1.x, y: pos.y * 0.1 + t_wave1.y };
+        const wave1 = fbmJsVec2(p_wave1, 3) * 2.5;
+        const t_wave2 = { x: time * -0.12, y: time * 0.18 };
+        const p_wave2 = { x: pos.x * 0.5 + t_wave2.x, y: pos.y * 0.5 + t_wave2.y };
+        const wave2 = fbmJsVec2(p_wave2, 3) * 0.4;
+        const t_wave3 = { x: time * 0.48, y: time * -0.36 };
+        const p_wave3 = { x: pos.x * 2.0 + t_wave3.x, y: pos.y * 2.0 + t_wave3.y };
+        const wave3 = fbmJsVec2(p_wave3, 3) * 0.1;
+        return wave1 + wave2 + wave3;
+    };
+
 
     // --- RENDERER INITIALIZATION ---
     let renderer: WebGPURenderer;
@@ -104,16 +148,16 @@ const WaterSim = () => {
     controls.target.set(0, -2, 0);
 
     // --- ENVIRONMENT ---
-    const waterBaseColor = new THREE.Color(0x00b2ff); // More vibrant tropical blue
+    const waterBaseColor = new THREE.Color(0x0094cc); // Deeper tropical blue
     const deepColor = new THREE.Color(0x003366);      // Deeper ocean blue
     const sunColor = new THREE.Color(0xfff5e6);
     const sandBaseColor = new THREE.Color(0xf0e0c8);  // Lighter, yellower sand
     const sandDeepColor = new THREE.Color(0xc8b090);
     
-    const zenithColor = '#1a6fbf';
-    const horizonColor = '#9dc7e1';
-    const hazeColor = '#ffffff';
-    const bottomColor = '#5a8fb3';
+    const zenithColor = '#0d2a4f';    // Deep blue
+    const horizonColor = '#3d80b8';   // Rich sky blue
+    const hazeColor = '#cce0ff';      // Light blue haze
+    const bottomColor = '#1a3a59';    // Dark muted blue
     
     scene.fog = new THREE.Fog(deepColor, 20, 60);
 
@@ -128,7 +172,7 @@ const WaterSim = () => {
             const mix = (x, y, a) => x * (1 - a) + y * a;
             return mix(mix(hashJs(n + 0.0), hashJs(n + 1.0), u.x), mix(hashJs(n + 57.0), hashJs(n + 58.0), u.x), u.y);
         };
-        const fbmJs = (p, octaves = 4) => {
+        const fbmJs = (p, octaves = 3) => { // Reduced octaves for softer noise
             let v = 0.0;
             let amp = 0.5;
             let freq = 2.0;
@@ -149,13 +193,13 @@ const WaterSim = () => {
                     const p = { x: x / size, y: y / size };
                     const q = { x: p.x * 4, y: p.y * 4 * stretchY }; // Base noise coords
                     
-                    let noiseVal = fbmJs(q, 4);
-                    noiseVal += 0.5 * fbmJs({x: q.x * 2, y: q.y * 2}, 4);
+                    let noiseVal = fbmJs(q, 3);
+                    noiseVal += 0.5 * fbmJs({x: q.x * 2, y: q.y * 2}, 3);
                     
-                    noiseVal = Math.pow(noiseVal, 2.5);
+                    noiseVal = Math.pow(noiseVal, 1.8); // Softer falloff for blurry effect
                     
-                    if (noiseVal > 0.35) {
-                        const alpha = Math.min((noiseVal - 0.35) * 2.5, 0.75); // Cloud density
+                    if (noiseVal > 0.4) {
+                        const alpha = Math.min((noiseVal - 0.4) * 1.5, 0.6); // Less dense, more transparent clouds
                         const index = (y * size + x) * 4;
                         data[index] = Math.min(255, data[index] + 255 * alpha);
                         data[index + 1] = Math.min(255, data[index + 1] + 255 * alpha);
@@ -166,7 +210,7 @@ const WaterSim = () => {
             ctx.putImageData(imageData, 0, 0);
         };
 
-        const size = 256; // Increased size for better cloud detail
+        const size = 256;
         const faces = ['px', 'nx', 'py', 'ny', 'pz', 'nz'];
         const cubeTex = new THREE.CubeTexture(faces.map(face => {
             const c = document.createElement('canvas');
@@ -193,15 +237,12 @@ const WaterSim = () => {
             }
     
             if (face === 'pz') {
-                ctx.fillStyle = sunColor.getStyle(); 
-                ctx.beginPath(); 
-                ctx.arc(size/2, size*0.4, size/10, 0, Math.PI * 2); 
-                ctx.fill();
-                const sunGrad = ctx.createRadialGradient(size/2, size*0.4, size/20, size/2, size*0.4, size/4);
-                sunGrad.addColorStop(0, 'rgba(255, 255, 240, 0.5)');
+                // Soft sun glow, no hard disk
+                const sunGrad = ctx.createRadialGradient(size / 2, size * 0.4, 0, size / 2, size * 0.4, size / 2);
+                sunGrad.addColorStop(0, 'rgba(255, 255, 240, 0.2)');
                 sunGrad.addColorStop(1, 'rgba(255, 255, 240, 0)');
                 ctx.fillStyle = sunGrad;
-                ctx.fillRect(0,0,size,size);
+                ctx.fillRect(0, 0, size, size);
             }
             return c;
         }));
@@ -213,9 +254,17 @@ const WaterSim = () => {
     scene.background = envMap;
     scene.environment = envMap;
 
+    // --- REAL-TIME REFLECTIONS ---
+    const cubeRenderTarget = new THREE.WebGLCubeRenderTarget(256);
+    const cubeCamera = new THREE.CubeCamera(1, 1000, cubeRenderTarget);
+    cubeCamera.position.set(0, 0, 0);
+    scene.add(cubeCamera);
+    const dynamicEnvMap = cubeRenderTarget.texture;
+
     const sun = new THREE.DirectionalLight(sunColor, 3.0);
     sun.position.set(10, 15, 10);
     scene.add(sun);
+    const sunDirection = sun.position.clone().normalize();
     const hemiLight = new THREE.HemisphereLight(zenithColor, bottomColor, 0.5);
     scene.add(hemiLight);
 
@@ -224,7 +273,6 @@ const WaterSim = () => {
         roughness: 0.05,
         metalness: 0.0,
         transparent: true,
-        opacity: 0.9,
     });
     
     const surfacePos = positionLocal.toVar();
@@ -233,7 +281,7 @@ const WaterSim = () => {
     // Multi-layered wave function for more realism
     const getWaveHeight = (pos: any, t: any) => {
         // Big, slow swells
-        const wave1 = fbm(pos.mul(0.1).add(t.mul(vec2(0.06, 0.03))), 3).mul(1.8);
+        const wave1 = fbm(pos.mul(0.1).add(t.mul(vec2(0.06, 0.03))), 3).mul(2.5);
         // Medium, faster chops moving in a different direction
         const wave2 = fbm(pos.mul(0.5).add(t.mul(vec2(-0.12, 0.18))), 3).mul(0.4);
         // Small, very fast ripples for surface detail
@@ -257,23 +305,55 @@ const WaterSim = () => {
     const surfaceNormal = calculateNormal(posXZ, 0.1);
     surfaceMaterial.normalNode = surfaceNormal;
     
-    // New physically-based color with reflection AND refraction
+    // Physically-based color with reflection AND refraction
     const viewDir = normalize(cameraPosition.sub(positionWorld));
     
     const reflectDir = reflect(viewDir.negate(), surfaceNormal);
-    const reflectionColor = cubeTexture(envMap, reflectDir);
+    const reflectionColor = cubeTexture(dynamicEnvMap, reflectDir);
 
     const refractDir = refract(viewDir.negate(), surfaceNormal, float(1.0 / 1.33));
-    const refractionColor = cubeTexture(envMap, refractDir);
+    const refractionColor = cubeTexture(dynamicEnvMap, refractDir);
 
     const depth = positionLocal.y.mul(-1.0).div(CUBE_SIZE / 2.0).add(1.0).saturate();
     const waterBodyColor = mix(color(waterBaseColor), color(deepColor), depth.pow(1.5));
 
     const transmission = mix(waterBodyColor, refractionColor, float(0.4));
     
-    const fresnel = float(1.0).sub(surfaceNormal.dot(viewDir).max(0.0)).pow(5.0);
+    // --- FRESNEL EFFECT (Schlick's Approximation) ---
+    const IOR = 1.33; // Index of Refraction for water
+    const R0 = ((1.0 - IOR) / (1.0 + IOR))**2; // Reflectance at normal incidence
+    
+    const cosTheta = surfaceNormal.dot(viewDir).max(0.0);
+    const fresnel = float(R0).add(float(1.0 - R0).mul(float(1.0).sub(cosTheta).pow(5.0)));
 
-    surfaceMaterial.colorNode = mix(transmission, reflectionColor, fresnel);
+    const baseWaterColor = mix(transmission, reflectionColor, fresnel);
+    const lightDir = vec3(sunDirection.x, sunDirection.y, sunDirection.z).normalize();
+
+    // --- VOLUMETRIC SOFT SHADOWS ---
+    const stepDist = float(2.0); // How far to look for an occluding wave
+    const samplePosXZ = posXZ.sub(lightDir.xz.mul(stepDist));
+    const occluderHeight = getWaveHeight(samplePosXZ, time);
+    const heightDifference = occluderHeight.sub(displacement);
+    const shadowIntensity = smoothstep(0.1, 1.5, heightDifference); // Soft transition based on height difference
+    const shadowFactor = mix(float(1.0), float(0.5), shadowIntensity); // Shadows reduce brightness by max 50%
+    const baseWaterColorWithShadows = baseWaterColor.mul(shadowFactor);
+
+    // --- SPECULAR HIGHLIGHT ---
+    const halfwayDir = normalize(lightDir.add(viewDir));
+    const shininess = float(400.0); // Tighter, more glittery highlight
+    const specularIntensity = surfaceNormal.dot(halfwayDir).max(0.0).pow(shininess);
+    const highlightColor = color(new THREE.Color(0xffffff));
+
+    const finalColorWithoutFoam = mix(baseWaterColorWithShadows, highlightColor, specularIntensity.mul(0.5));
+    
+    // --- FOAM ---
+    const foamColor = color(new THREE.Color(0.95, 0.95, 1.0));
+    const foamThreshold = float(2.0);
+    const foamNoise = fbm(posXZ.mul(4.0).add(time.mul(-0.3)), 3);
+    let foamFactor = displacement.sub(foamThreshold).mul(0.5).saturate();
+    foamFactor = foamFactor.mul(smoothstep(0.4, 0.7, foamNoise));
+    surfaceMaterial.colorNode = mix(finalColorWithoutFoam, foamColor, foamFactor);
+    surfaceMaterial.opacityNode = mix(float(0.9), float(1.0), foamFactor);
 
     // --- 2. SAND FLOOR ---
     const sandMaterial = new MeshStandardNodeMaterial({
@@ -284,15 +364,11 @@ const WaterSim = () => {
     const sandPos = positionLocal.toVar();
     const sandDune = fbm(sandPos.xz.mul(0.2), 3).mul(0.8);
     sandMaterial.positionNode = vec3(sandPos.x, sandPos.y.add(sandDune), sandPos.z);
-    
-    // Improved caustics by multiplying two scrolling noise layers
     const causticsTime = time.mul(0.2);
     const causticLayer1 = fbm(uv().mul(6.0).add(causticsTime.mul(vec2(0.2, 0.15))), 3);
     const causticLayer2 = fbm(uv().mul(8.0).add(causticsTime.mul(vec2(-0.1, -0.25))), 3);
     const caustics = causticLayer1.mul(causticLayer2).pow(4.0).mul(0.6).saturate();
-    
     sandMaterial.colorNode = mix(color(sandDeepColor), color(sandBaseColor), noise(uv().mul(4.0))).add(caustics.mul(color(sunColor)));
-
     const sandGeo = new THREE.PlaneGeometry(CUBE_SIZE, CUBE_SIZE, 24, 24);
     const sandFloor = new THREE.Mesh(sandGeo, sandMaterial);
     sandFloor.rotation.x = -Math.PI / 2;
@@ -307,20 +383,28 @@ const WaterSim = () => {
     });
     const sideDepth = positionLocal.y.add(CUBE_SIZE / 2).div(CUBE_SIZE);
     sideMaterial.colorNode = mix(color(deepColor), color(waterBaseColor), sideDepth);
-
     const bottomMaterial = new MeshStandardNodeMaterial({ transparent: true, opacity: 0 });
-    
     const cubeMaterials = [sideMaterial, sideMaterial, surfaceMaterial, bottomMaterial, sideMaterial, sideMaterial];
     const cubeGeo = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE, 16, 1, 16);
     const waterCube = new THREE.Mesh(cubeGeo, cubeMaterials);
     scene.add(waterCube);
+
+    // --- FLOATING CUBE ---
+    const floatingCubeGeo = new THREE.BoxGeometry(1, 1, 1);
+    const floatingCubeMat = new THREE.MeshStandardMaterial({ 
+        color: 0xff0000,
+        roughness: 0.1,
+        metalness: 0.5
+    });
+    const floatingCube = new THREE.Mesh(floatingCubeGeo, floatingCubeMat);
+    floatingCube.position.set(3, 2, -4); // Initial position
+    scene.add(floatingCube);
 
     // --- DECORATIONS (Optimized) ---
     const seaweedCount = 15;
     const seaweedGeo = new THREE.PlaneGeometry(0.3, 3, 1, 3);
     seaweedGeo.translate(0, 1.5, 0); 
     const seaweedMaterial = new MeshStandardNodeMaterial({ color: 0x143b14, side: THREE.DoubleSide });
-    // More organic sway with two sine waves
     const sway1 = sin(time.mul(1.0).add(instanceIndex.mul(0.5))).mul(0.5);
     const sway2 = sin(time.mul(0.4).add(instanceIndex.mul(0.8))).mul(0.5);
     const seaweedSway = sway1.add(sway2).mul(positionLocal.y.div(3.0)).mul(0.4);
@@ -353,6 +437,15 @@ const WaterSim = () => {
         if (!renderer || !renderer.domElement) return;
 
         const timeVal = Date.now() * 0.001;
+        
+        // Animate floating cube
+        const cubePos = floatingCube.position;
+        const waveHeight = getWaveHeightJs({ x: cubePos.x, y: cubePos.z }, timeVal);
+        // Correctly position the cube on the water surface by adding the water's base height (CUBE_SIZE / 2)
+        floatingCube.position.y = (CUBE_SIZE / 2) + waveHeight;
+        floatingCube.rotation.y = timeVal * 0.2;
+        floatingCube.rotation.x = timeVal * 0.1;
+
         for (let i = 0; i < bubbleCount; i++) {
             const b = bubbleData[i];
             const y = -CUBE_SIZE / 2 + ((timeVal * b.speed + b.offset) % CUBE_SIZE);
@@ -362,6 +455,17 @@ const WaterSim = () => {
             bubbleMesh.setMatrixAt(i, dummy.matrix);
         }
         bubbleMesh.instanceMatrix.needsUpdate = true;
+        
+        // Update real-time reflection map
+        waterCube.visible = false;
+        seaweedMesh.visible = false;
+        sandFloor.visible = false;
+        bubbleMesh.visible = false;
+        cubeCamera.update(renderer, scene);
+        waterCube.visible = true;
+        seaweedMesh.visible = true;
+        sandFloor.visible = true;
+        bubbleMesh.visible = true;
 
         controls.update();
         renderer.render(scene, camera);
@@ -394,6 +498,8 @@ const WaterSim = () => {
         sandGeo.dispose();
         seaweedGeo.dispose();
         bubbleGeo.dispose();
+        floatingCubeGeo.dispose();
+        cubeRenderTarget.dispose();
         envMap.dispose();
         renderer.dispose();
     };
