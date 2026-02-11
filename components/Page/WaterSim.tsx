@@ -3,7 +3,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { WebGPURenderer, MeshStandardNodeMaterial } from 'three/webgpu';
 import { 
@@ -13,247 +13,389 @@ import {
     vec3, 
     positionLocal, 
     positionWorld,
-    normalWorld, 
     cameraPosition,
     time,
     mix, 
-    smoothstep, 
-    mx_noise_float, 
-    fog,
-    rangeFogFactor
+    reflect,
+    refract,
+    normalize,
+    cubeTexture,
+    sin,
+    cos,
+    uv,
+    instanceIndex
 } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
+// --- ULTRA OPTIMIZED TSL UTILS ---
+const fract = (x: any) => x.sub(x.floor());
+const hash = (p: any) => fract(sin(p.dot(vec2(12.9898, 78.233))).mul(43758.5453));
+
+const noise = (p: any) => {
+    const i = p.floor();
+    const f = fract(p);
+    const u = f.mul(f).mul(vec2(3.0).sub(f.mul(2.0)));
+    return mix(hash(i), hash(i.add(vec2(1, 0))), u.x)
+        .add(u.y.mul(hash(i.add(vec2(0, 1))).sub(hash(i))).mul(float(1.0).sub(u.x)))
+        .add(u.y.mul(hash(i.add(vec2(1, 1))).sub(hash(i.add(vec2(1, 0))))).mul(u.x));
+};
+
+// Multi-octave FBM for detailed noise
+const fbm = (p: any, octaves = 3) => {
+    let v = float(0);
+    let amp = float(0.5);
+    let p_mut = p.toVar(); // Create a mutable variable for the loop
+    for(let i = 0; i < octaves; i++) {
+        v = v.add(noise(p_mut).mul(amp));
+        p_mut = p_mut.mul(2.0);
+        amp = amp.mul(0.5);
+    }
+    return v;
+};
+
 const WaterSim = () => {
   const mountRef = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!mountRef.current) return;
 
-    // --- SETUP ---
-    const width = window.innerWidth;
-    const height = window.innerHeight;
+    // --- RENDERER INITIALIZATION ---
+    let renderer: WebGPURenderer;
+    let canvas: HTMLCanvasElement;
 
-    const renderer = new WebGPURenderer({ 
-        antialias: true, 
-        forceWebGL: false 
-    });
-    renderer.setPixelRatio(window.devicePixelRatio); 
-    renderer.setSize(width, height);
+    try {
+      canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2');
+      if (!gl) {
+        setError("WebGL2 is not supported. This simulation requires WebGL2/WebGPU.");
+        return;
+      }
+
+      renderer = new WebGPURenderer({ 
+        canvas: canvas,
+        antialias: true,
+        forceWebGL: true
+      });
+      
+      if (!renderer) throw new Error("Renderer failed to init");
+    } catch (e: any) {
+      console.error(e);
+      setError("Failed to initialize the graphics device.");
+      return;
+    }
+
+    const CUBE_SIZE = 30;
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); // Capped pixel ratio for performance
+    renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.2;
     mountRef.current.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-
-    const camera = new THREE.PerspectiveCamera(55, width / height, 0.1, 2000);
-    camera.position.set(100, 60, 100);
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.set(20, 10, 20);
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 0, 0);
     controls.enableDamping = true;
-    controls.maxDistance = 800;
-    controls.minPolarAngle = 0;
-    controls.maxPolarAngle = Math.PI * 0.49; // Keep camera above water level
+    controls.maxDistance = 60;
+    controls.minDistance = 5;
+    controls.target.set(0, -2, 0);
 
-    // --- PROCEDURAL CUBEMAP GENERATOR ---
-    const createProceduralCubeTexture = () => {
-        const size = 512;
-        const canvases = [];
-        const faces = ['px', 'nx', 'py', 'ny', 'pz', 'nz'];
+    // --- ENVIRONMENT ---
+    const waterBaseColor = new THREE.Color(0x00b2ff); // More vibrant tropical blue
+    const deepColor = new THREE.Color(0x003366);      // Deeper ocean blue
+    const sunColor = new THREE.Color(0xfff5e6);
+    const sandBaseColor = new THREE.Color(0xf0e0c8);  // Lighter, yellower sand
+    const sandDeepColor = new THREE.Color(0xc8b090);
+    
+    const zenithColor = '#1a6fbf';
+    const horizonColor = '#9dc7e1';
+    const hazeColor = '#ffffff';
+    const bottomColor = '#5a8fb3';
+    
+    scene.fog = new THREE.Fog(deepColor, 20, 60);
 
-        const skyColor = '#3282b8';
-        const horizonColor = '#bbe1fa';
-        const deepSkyColor = '#0f4c75';
-        const bottomColor = '#001e2b';
-
-        for (let i = 0; i < 6; i++) {
-            const canvas = document.createElement('canvas');
-            canvas.width = size;
-            canvas.height = size;
-            const ctx = canvas.getContext('2d')!;
-            
-            // Default background
-            ctx.fillStyle = skyColor;
-            ctx.fillRect(0, 0, size, size);
-
-            if (faces[i] === 'py') {
-                // Top face: deep sky
-                ctx.fillStyle = deepSkyColor;
-                ctx.fillRect(0, 0, size, size);
-                const grad = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
-                grad.addColorStop(0, skyColor);
-                grad.addColorStop(1, deepSkyColor);
-                ctx.fillStyle = grad;
-                ctx.fillRect(0, 0, size, size);
-            } else if (faces[i] === 'ny') {
-                // Bottom face: dark water/void
-                ctx.fillStyle = bottomColor;
-                ctx.fillRect(0, 0, size, size);
-            } else {
-                // Side faces: Horizon gradient
-                const grad = ctx.createLinearGradient(0, 0, 0, size);
-                grad.addColorStop(0, deepSkyColor);
-                grad.addColorStop(0.5, skyColor);
-                grad.addColorStop(1, horizonColor);
-                ctx.fillStyle = grad;
-                ctx.fillRect(0, 0, size, size);
+    const createSky = () => {
+        // JS Noise implementation for canvas cloud generation
+        const hashJs = (n) => { let x = Math.sin(n) * 43758.5453; return x - Math.floor(x); }
+        const noiseJs = (p) => {
+            let i = { x: Math.floor(p.x), y: Math.floor(p.y) };
+            let f = { x: p.x - i.x, y: p.y - i.y };
+            let u = { x: f.x*f.x*(3.0-2.0*f.x), y: f.y*f.y*(3.0-2.0*f.y) };
+            const n = i.x + i.y * 57.0;
+            const mix = (x, y, a) => x * (1 - a) + y * a;
+            return mix(mix(hashJs(n + 0.0), hashJs(n + 1.0), u.x), mix(hashJs(n + 57.0), hashJs(n + 58.0), u.x), u.y);
+        };
+        const fbmJs = (p, octaves = 4) => {
+            let v = 0.0;
+            let amp = 0.5;
+            let freq = 2.0;
+            for (let i = 0; i < octaves; i++) {
+                v += amp * noiseJs({x: p.x * freq, y: p.y * freq});
+                freq *= 2.0;
+                amp *= 0.5;
             }
-            canvases.push(canvas);
-        }
+            return v;
+        };
+        
+        // Function to draw clouds
+        const drawClouds = (ctx, size, stretchY = 1.0) => {
+            const imageData = ctx.getImageData(0, 0, size, size);
+            const data = imageData.data;
+            for (let y = 0; y < size; y++) {
+                for (let x = 0; x < size; x++) {
+                    const p = { x: x / size, y: y / size };
+                    const q = { x: p.x * 4, y: p.y * 4 * stretchY }; // Base noise coords
+                    
+                    let noiseVal = fbmJs(q, 4);
+                    noiseVal += 0.5 * fbmJs({x: q.x * 2, y: q.y * 2}, 4);
+                    
+                    noiseVal = Math.pow(noiseVal, 2.5);
+                    
+                    if (noiseVal > 0.35) {
+                        const alpha = Math.min((noiseVal - 0.35) * 2.5, 0.75); // Cloud density
+                        const index = (y * size + x) * 4;
+                        data[index] = Math.min(255, data[index] + 255 * alpha);
+                        data[index + 1] = Math.min(255, data[index + 1] + 255 * alpha);
+                        data[index + 2] = Math.min(255, data[index + 2] + 255 * alpha);
+                    }
+                }
+            }
+            ctx.putImageData(imageData, 0, 0);
+        };
 
-        const loader = new THREE.CubeTextureLoader();
-        // Since loader.load expect URLs, we can use canvases as image sources directly 
-        // by converting them or using the CubeTexture constructor with images array.
-        const texture = new THREE.CubeTexture(canvases as any);
-        texture.needsUpdate = true;
-        return texture;
+        const size = 256; // Increased size for better cloud detail
+        const faces = ['px', 'nx', 'py', 'ny', 'pz', 'nz'];
+        const cubeTex = new THREE.CubeTexture(faces.map(face => {
+            const c = document.createElement('canvas');
+            c.width = c.height = size;
+            const ctx = c.getContext('2d')!;
+            const grad = ctx.createLinearGradient(0, 0, 0, size);
+            
+            if (face === 'py') {
+                ctx.fillStyle = zenithColor; ctx.fillRect(0, 0, size, size);
+            } else if (face === 'ny') {
+                ctx.fillStyle = bottomColor; ctx.fillRect(0, 0, size, size);
+            } else {
+                grad.addColorStop(0, zenithColor);
+                grad.addColorStop(0.45, horizonColor);
+                grad.addColorStop(0.5, hazeColor);
+                grad.addColorStop(0.55, horizonColor);
+                grad.addColorStop(1, bottomColor);
+                ctx.fillStyle = grad; ctx.fillRect(0, 0, size, size);
+            }
+    
+            if (face !== 'ny') {
+                const stretch = (face === 'py') ? 1.0 : 3.0;
+                drawClouds(ctx, size, stretch);
+            }
+    
+            if (face === 'pz') {
+                ctx.fillStyle = sunColor.getStyle(); 
+                ctx.beginPath(); 
+                ctx.arc(size/2, size*0.4, size/10, 0, Math.PI * 2); 
+                ctx.fill();
+                const sunGrad = ctx.createRadialGradient(size/2, size*0.4, size/20, size/2, size*0.4, size/4);
+                sunGrad.addColorStop(0, 'rgba(255, 255, 240, 0.5)');
+                sunGrad.addColorStop(1, 'rgba(255, 255, 240, 0)');
+                ctx.fillStyle = sunGrad;
+                ctx.fillRect(0,0,size,size);
+            }
+            return c;
+        }));
+        cubeTex.needsUpdate = true;
+        return cubeTex;
     };
 
-    const cubeTexture = createProceduralCubeTexture();
-    scene.background = cubeTexture;
-    scene.environment = cubeTexture;
+    const envMap = createSky();
+    scene.background = envMap;
+    scene.environment = envMap;
 
-    // --- LIGHTING ---
-    const sunLight = new THREE.DirectionalLight(0xffffff, 4.0);
-    sunLight.position.set(200, 200, 100);
-    scene.add(sunLight);
+    const sun = new THREE.DirectionalLight(sunColor, 3.0);
+    sun.position.set(10, 15, 10);
+    scene.add(sun);
+    const hemiLight = new THREE.HemisphereLight(zenithColor, bottomColor, 0.5);
+    scene.add(hemiLight);
 
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
-    scene.add(ambientLight);
-
-    // --- TSL WATER LOGIC ---
-
-    const fbm = (p: any) => {
-        let value = float(0.0);
-        let amplitude = float(0.5);
-        let frequency = float(0.1); 
-        const shift = vec2(10.0);
-        
-        value = value.add(mx_noise_float(p.mul(frequency)).mul(amplitude));
-        
-        amplitude = amplitude.mul(0.5);
-        frequency = frequency.mul(2.2);
-        value = value.add(mx_noise_float(p.mul(frequency).add(shift)).mul(amplitude));
-
-        amplitude = amplitude.mul(0.5);
-        frequency = frequency.mul(2.0);
-        value = value.add(mx_noise_float(p.mul(frequency).add(shift.mul(4.5))).mul(amplitude));
-        
-        return value;
+    // --- 1. WATER SURFACE ---
+    const surfaceMaterial = new MeshStandardNodeMaterial({
+        roughness: 0.05,
+        metalness: 0.0,
+        transparent: true,
+        opacity: 0.9,
+    });
+    
+    const surfacePos = positionLocal.toVar();
+    const posXZ = surfacePos.xz;
+    
+    // Multi-layered wave function for more realism
+    const getWaveHeight = (pos: any, t: any) => {
+        // Big, slow swells
+        const wave1 = fbm(pos.mul(0.1).add(t.mul(vec2(0.06, 0.03))), 3).mul(1.8);
+        // Medium, faster chops moving in a different direction
+        const wave2 = fbm(pos.mul(0.5).add(t.mul(vec2(-0.12, 0.18))), 3).mul(0.4);
+        // Small, very fast ripples for surface detail
+        const wave3 = fbm(pos.mul(2.0).add(t.mul(vec2(0.48, -0.36))), 3).mul(0.1);
+        return wave1.add(wave2).add(wave3);
     };
-
-    const waterMaterial = new MeshStandardNodeMaterial();
-    waterMaterial.roughness = float(0.01);
-    waterMaterial.metalness = float(0.9);
-
-    const timeNode = time.mul(0.5);
-    // Add two layers of noise moving at different speeds for organic waves
-    const worldXZ1 = positionLocal.xz.add(timeNode.mul(1.5));
-    const worldXZ2 = positionLocal.xz.mul(1.2).sub(timeNode.mul(0.8));
     
-    const noiseVal = fbm(worldXZ1).add(fbm(worldXZ2)).mul(0.5);
+    const displacement = getWaveHeight(posXZ, time);
+    surfaceMaterial.positionNode = vec3(surfacePos.x, surfacePos.y.add(displacement), surfacePos.z);
     
-    const waveHeight = float(4.0);
-    const displacement = noiseVal.mul(waveHeight);
-
-    // Vertex Displacement
-    waterMaterial.positionNode = vec3(positionLocal.x, positionLocal.y.add(displacement), positionLocal.z);
-
-    // Color/Visual Logic
-    const deepBlue = color(0x053f5e);
-    const surfaceBlue = color(0x118ab2);
-    const foamColor = color(0xffffff);
-
-    const colorMix = smoothstep(-1.5, 2.5, displacement);
-    const baseColor = mix(deepBlue, surfaceBlue, colorMix);
-
-    // More aggressive foam at peaks
-    const foamMask = smoothstep(1.5, 3.5, displacement);
-    const colorWithFoam = mix(baseColor, foamColor, foamMask);
-
-    // Fresnel effect
-    const viewDir = cameraPosition.sub(positionWorld).normalize();
-    const fresnel = float(1.0).sub(normalWorld.dot(viewDir).max(0.0)).pow(4.0).toVar();
+    const calculateNormal = (pos: any, offset: number) => {
+        const delta = vec2(offset, 0);
+        // Add a 4th layer of high-frequency noise ONLY to normals for extra sparkle
+        const normalDetail = fbm(pos.mul(10.0).add(time.mul(vec2(-1.2, 0.9))), 2).mul(0.1);
+        
+        const h0 = getWaveHeight(pos, time).add(normalDetail);
+        const hx = getWaveHeight(pos.add(delta.xy), time).add(normalDetail);
+        const hz = getWaveHeight(pos.add(delta.yx), time).add(normalDetail);
+        return normalize(vec3(h0.sub(hx), float(offset * 2.0), h0.sub(hz)));
+    };
+    const surfaceNormal = calculateNormal(posXZ, 0.1);
+    surfaceMaterial.normalNode = surfaceNormal;
     
-    // Mix in environment reflections and sky colors
-    waterMaterial.colorNode = mix(colorWithFoam, foamColor.mul(0.9), fresnel.mul(0.5));
-    waterMaterial.opacityNode = float(0.95);
-    waterMaterial.transparent = true;
+    // New physically-based color with reflection AND refraction
+    const viewDir = normalize(cameraPosition.sub(positionWorld));
+    
+    const reflectDir = reflect(viewDir.negate(), surfaceNormal);
+    const reflectionColor = cubeTexture(envMap, reflectDir);
 
-    // --- GEOMETRY ---
-    const geometry = new THREE.PlaneGeometry(600, 600, 512, 512);
-    geometry.rotateX(-Math.PI / 2);
+    const refractDir = refract(viewDir.negate(), surfaceNormal, float(1.0 / 1.33));
+    const refractionColor = cubeTexture(envMap, refractDir);
+
+    const depth = positionLocal.y.mul(-1.0).div(CUBE_SIZE / 2.0).add(1.0).saturate();
+    const waterBodyColor = mix(color(waterBaseColor), color(deepColor), depth.pow(1.5));
+
+    const transmission = mix(waterBodyColor, refractionColor, float(0.4));
     
-    const waterMesh = new THREE.Mesh(geometry, waterMaterial);
-    scene.add(waterMesh);
-    
-    // Block Base
-    const blockGeo = new THREE.BoxGeometry(600, 100, 600);
-    blockGeo.translate(0, -50.1, 0);
-    const blockMat = new THREE.MeshStandardMaterial({ 
-        color: 0x001e2b,
+    const fresnel = float(1.0).sub(surfaceNormal.dot(viewDir).max(0.0)).pow(5.0);
+
+    surfaceMaterial.colorNode = mix(transmission, reflectionColor, fresnel);
+
+    // --- 2. SAND FLOOR ---
+    const sandMaterial = new MeshStandardNodeMaterial({
         roughness: 1.0,
         metalness: 0.0,
+        side: THREE.DoubleSide
     });
-    const blockMesh = new THREE.Mesh(blockGeo, blockMat);
-    scene.add(blockMesh);
+    const sandPos = positionLocal.toVar();
+    const sandDune = fbm(sandPos.xz.mul(0.2), 3).mul(0.8);
+    sandMaterial.positionNode = vec3(sandPos.x, sandPos.y.add(sandDune), sandPos.z);
+    
+    // Improved caustics by multiplying two scrolling noise layers
+    const causticsTime = time.mul(0.2);
+    const causticLayer1 = fbm(uv().mul(6.0).add(causticsTime.mul(vec2(0.2, 0.15))), 3);
+    const causticLayer2 = fbm(uv().mul(8.0).add(causticsTime.mul(vec2(-0.1, -0.25))), 3);
+    const caustics = causticLayer1.mul(causticLayer2).pow(4.0).mul(0.6).saturate();
+    
+    sandMaterial.colorNode = mix(color(sandDeepColor), color(sandBaseColor), noise(uv().mul(4.0))).add(caustics.mul(color(sunColor)));
 
-    // Bottom Floor
-    const floorGeo = new THREE.PlaneGeometry(600, 600);
-    floorGeo.rotateX(-Math.PI / 2);
-    floorGeo.translate(0, -100, 0);
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x011627 });
-    const floorMesh = new THREE.Mesh(floorGeo, floorMat);
-    scene.add(floorMesh);
+    const sandGeo = new THREE.PlaneGeometry(CUBE_SIZE, CUBE_SIZE, 24, 24);
+    const sandFloor = new THREE.Mesh(sandGeo, sandMaterial);
+    sandFloor.rotation.x = -Math.PI / 2;
+    sandFloor.position.y = -CUBE_SIZE / 2;
+    scene.add(sandFloor);
 
-    // --- FOG ---
-    const skyFogColor = new THREE.Color(0xbbe1fa);
-    const airFog = fog(color(skyFogColor), rangeFogFactor(200, 800));
-    const underwaterColor = new THREE.Color(0x001e2b);
-    const waterFog = fog(color(underwaterColor), rangeFogFactor(0, 100));
+    // --- 3. WATER VOLUME ---
+    const sideMaterial = new MeshStandardNodeMaterial({
+        transparent: true,
+        opacity: 0.4,
+        color: waterBaseColor,
+    });
+    const sideDepth = positionLocal.y.add(CUBE_SIZE / 2).div(CUBE_SIZE);
+    sideMaterial.colorNode = mix(color(deepColor), color(waterBaseColor), sideDepth);
+
+    const bottomMaterial = new MeshStandardNodeMaterial({ transparent: true, opacity: 0 });
+    
+    const cubeMaterials = [sideMaterial, sideMaterial, surfaceMaterial, bottomMaterial, sideMaterial, sideMaterial];
+    const cubeGeo = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE, 16, 1, 16);
+    const waterCube = new THREE.Mesh(cubeGeo, cubeMaterials);
+    scene.add(waterCube);
+
+    // --- DECORATIONS (Optimized) ---
+    const seaweedCount = 15;
+    const seaweedGeo = new THREE.PlaneGeometry(0.3, 3, 1, 3);
+    seaweedGeo.translate(0, 1.5, 0); 
+    const seaweedMaterial = new MeshStandardNodeMaterial({ color: 0x143b14, side: THREE.DoubleSide });
+    // More organic sway with two sine waves
+    const sway1 = sin(time.mul(1.0).add(instanceIndex.mul(0.5))).mul(0.5);
+    const sway2 = sin(time.mul(0.4).add(instanceIndex.mul(0.8))).mul(0.5);
+    const seaweedSway = sway1.add(sway2).mul(positionLocal.y.div(3.0)).mul(0.4);
+    seaweedMaterial.positionNode = positionLocal.add(vec3(seaweedSway, 0, 0));
+    const seaweedMesh = new THREE.InstancedMesh(seaweedGeo, seaweedMaterial, seaweedCount);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < seaweedCount; i++) {
+        dummy.position.set((Math.random() - 0.5) * (CUBE_SIZE - 6), -CUBE_SIZE / 2, (Math.random() - 0.5) * (CUBE_SIZE - 6));
+        dummy.scale.setScalar(0.7 + Math.random());
+        dummy.updateMatrix();
+        seaweedMesh.setMatrixAt(i, dummy.matrix);
+    }
+    scene.add(seaweedMesh);
+
+    const bubbleCount = 20;
+    const bubbleGeo = new THREE.SphereGeometry(0.08, 4, 4);
+    const bubbleMaterial = new MeshStandardNodeMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 });
+    const bubbleMesh = new THREE.InstancedMesh(bubbleGeo, bubbleMaterial, bubbleCount);
+    const bubbleData = Array.from({ length: bubbleCount }, () => ({
+        x: (Math.random() - 0.5) * (CUBE_SIZE - 2),
+        z: (Math.random() - 0.5) * (CUBE_SIZE - 2),
+        speed: 0.05 + Math.random() * 0.05,
+        offset: Math.random() * CUBE_SIZE,
+        wobbleAmp: Math.random() * 0.2,
+        wobbleFreq: 0.5 + Math.random() * 1.5,
+    }));
+    scene.add(bubbleMesh);
 
     const animate = () => {
-        controls.update();
+        if (!renderer || !renderer.domElement) return;
 
-        const isUnderwater = camera.position.y < 0;
-
-        if (isUnderwater) {
-            scene.background = underwaterColor;
-            scene.fogNode = waterFog;
-            sunLight.intensity = 0.5;
-            ambientLight.intensity = 0.2;
-        } else {
-            scene.background = cubeTexture;
-            scene.fogNode = airFog;
-            sunLight.intensity = 4.0;
-            ambientLight.intensity = 0.4;
+        const timeVal = Date.now() * 0.001;
+        for (let i = 0; i < bubbleCount; i++) {
+            const b = bubbleData[i];
+            const y = -CUBE_SIZE / 2 + ((timeVal * b.speed + b.offset) % CUBE_SIZE);
+            const x = b.x + Math.sin(y * b.wobbleFreq) * b.wobbleAmp;
+            dummy.position.set(x, y, b.z);
+            dummy.updateMatrix();
+            bubbleMesh.setMatrixAt(i, dummy.matrix);
         }
+        bubbleMesh.instanceMatrix.needsUpdate = true;
 
+        controls.update();
         renderer.render(scene, camera);
     };
-
     renderer.setAnimationLoop(animate);
 
     const handleResize = () => {
+        if (!renderer) return;
         camera.aspect = window.innerWidth / window.innerHeight;
         camera.updateProjectionMatrix();
         renderer.setSize(window.innerWidth, window.innerHeight);
     };
     window.addEventListener('resize', handleResize);
 
+    const onContextLost = (e: Event) => {
+        e.preventDefault();
+        setError("Graphics context lost. This can happen if your computer goes to sleep or is under high load.");
+        renderer.setAnimationLoop(null);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+
     return () => {
-      renderer.setAnimationLoop(null);
-      window.removeEventListener('resize', handleResize);
-      if (mountRef.current) {
-          mountRef.current.innerHTML = '';
-      }
-      geometry.dispose();
-      waterMaterial.dispose();
-      blockGeo.dispose();
-      blockMat.dispose();
-      floorGeo.dispose();
-      floorMat.dispose();
-      cubeTexture.dispose();
+        renderer.setAnimationLoop(null);
+        window.removeEventListener('resize', handleResize);
+        canvas.removeEventListener('webglcontextlost', onContextLost);
+        if (mountRef.current && renderer.domElement.parentNode === mountRef.current) {
+          mountRef.current.removeChild(renderer.domElement);
+        }
+        cubeGeo.dispose();
+        sandGeo.dispose();
+        seaweedGeo.dispose();
+        bubbleGeo.dispose();
+        envMap.dispose();
+        renderer.dispose();
     };
   }, []);
 
@@ -263,10 +405,30 @@ const WaterSim = () => {
         style={{ 
             width: '100vw', 
             height: '100vh', 
-            overflow: 'hidden',
-            backgroundColor: '#000' 
+            overflow: 'hidden', 
+            background: '#000',
+            cursor: 'grab',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: '#fff',
+            fontFamily: 'sans-serif',
+            textAlign: 'center'
         }} 
-    />
+    >
+      {error && (
+        <div style={{ maxWidth: '400px', background: 'rgba(20, 20, 20, 0.9)', padding: '30px', borderRadius: '12px', border: '1px solid rgba(255, 255, 255, 0.1)', boxShadow: '0 10px 30px rgba(0,0,0,0.5)' }}>
+          <h2 style={{ marginBottom: '15px', color: '#ff5555' }}>Notice</h2>
+          <p style={{ lineHeight: '1.6', fontSize: '14px', opacity: 0.8 }}>{error}</p>
+          <button 
+            onClick={() => window.location.reload()}
+            style={{ marginTop: '20px', padding: '10px 20px', borderRadius: '6px', border: 'none', background: '#333', color: '#fff', cursor: 'pointer', fontWeight: 'bold' }}
+          >
+            Reload Page
+          </button>
+        </div>
+      )}
+    </div>
   );
 };
 
