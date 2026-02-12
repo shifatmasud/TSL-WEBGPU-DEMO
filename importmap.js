@@ -7,6 +7,7 @@
     "three": "https://esm.sh/three@0.180.0",
     "three/webgpu": "https://esm.sh/three@0.180.0/webgpu?external=three",
     "three/tsl": "https://esm.sh/three@0.180.0/tsl?external=three",
+    "three/nodes": "https://esm.sh/three@0.180.0/nodes?external=three",
     "three/addons/": "https://esm.sh/three@0.180.0/examples/jsm/?external=three",
     "gsap": "https://esm.sh/gsap@3.13.0",
     "framer-motion": "https://esm.sh/framer-motion@12.23.24?external=react,react-dom"

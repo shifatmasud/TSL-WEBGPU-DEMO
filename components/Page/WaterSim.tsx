@@ -1,11 +1,13 @@
 
+
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { WebGPURenderer, MeshStandardNodeMaterial } from 'three/webgpu';
+import { WebGPURenderer } from 'three/webgpu';
+import { MeshStandardNodeMaterial } from 'three/nodes';
 import { 
     color, 
     float, 
@@ -105,27 +107,27 @@ const WaterSim = () => {
 
 
     // --- RENDERER INITIALIZATION ---
+    // FIX: Cast navigator to 'any' to access the experimental 'gpu' property for WebGPU.
+    if (!(navigator as any).gpu) {
+        setError("WebGPU is not supported on this browser. This simulation requires a modern browser like Chrome or Edge with WebGPU enabled.");
+        return;
+    }
+    
     let renderer: WebGPURenderer;
     let canvas: HTMLCanvasElement;
 
     try {
       canvas = document.createElement('canvas');
-      const gl = canvas.getContext('webgl2');
-      if (!gl) {
-        setError("WebGL2 is not supported. This simulation requires WebGL2/WebGPU.");
-        return;
-      }
-
+      
       renderer = new WebGPURenderer({ 
         canvas: canvas,
-        antialias: true,
-        forceWebGL: true
+        antialias: true
       });
       
       if (!renderer) throw new Error("Renderer failed to init");
     } catch (e: any) {
       console.error(e);
-      setError("Failed to initialize the graphics device.");
+      setError("Failed to initialize the WebGPU device. Your browser might support WebGPU, but it could be disabled or encountering an issue.");
       return;
     }
 
@@ -163,16 +165,16 @@ const WaterSim = () => {
 
     const createSky = () => {
         // JS Noise implementation for canvas cloud generation
-        const hashJs = (n) => { let x = Math.sin(n) * 43758.5453; return x - Math.floor(x); }
-        const noiseJs = (p) => {
+        const hashJs = (n: number) => { let x = Math.sin(n) * 43758.5453; return x - Math.floor(x); }
+        const noiseJs = (p: {x: number, y: number}) => {
             let i = { x: Math.floor(p.x), y: Math.floor(p.y) };
             let f = { x: p.x - i.x, y: p.y - i.y };
             let u = { x: f.x*f.x*(3.0-2.0*f.x), y: f.y*f.y*(3.0-2.0*f.y) };
             const n = i.x + i.y * 57.0;
-            const mix = (x, y, a) => x * (1 - a) + y * a;
+            const mix = (x: number, y: number, a: number) => x * (1 - a) + y * a;
             return mix(mix(hashJs(n + 0.0), hashJs(n + 1.0), u.x), mix(hashJs(n + 57.0), hashJs(n + 58.0), u.x), u.y);
         };
-        const fbmJs = (p, octaves = 3) => { // Reduced octaves for softer noise
+        const fbmJs = (p: {x: number, y: number}, octaves = 3) => { // Reduced octaves for softer noise
             let v = 0.0;
             let amp = 0.5;
             let freq = 2.0;
@@ -185,7 +187,7 @@ const WaterSim = () => {
         };
         
         // Function to draw clouds
-        const drawClouds = (ctx, size, stretchY = 1.0) => {
+        const drawClouds = (ctx: CanvasRenderingContext2D, size: number, stretchY = 1.0) => {
             const imageData = ctx.getImageData(0, 0, size, size);
             const data = imageData.data;
             for (let y = 0; y < size; y++) {
@@ -364,10 +366,19 @@ const WaterSim = () => {
     const sandPos = positionLocal.toVar();
     const sandDune = fbm(sandPos.xz.mul(0.2), 3).mul(0.8);
     sandMaterial.positionNode = vec3(sandPos.x, sandPos.y.add(sandDune), sandPos.z);
-    const causticsTime = time.mul(0.2);
-    const causticLayer1 = fbm(uv().mul(6.0).add(causticsTime.mul(vec2(0.2, 0.15))), 3);
-    const causticLayer2 = fbm(uv().mul(8.0).add(causticsTime.mul(vec2(-0.1, -0.25))), 3);
-    const caustics = causticLayer1.mul(causticLayer2).pow(4.0).mul(0.6).saturate();
+    
+    // New caustics based on Shader Art Coding video
+    const causticsTime = time.mul(0.1);
+    const causticsUV = uv().mul(3.0); // Base scale
+    // Layer 1
+    const l1 = fbm(causticsUV.add(causticsTime.mul(vec2(0.2, 0.1))), 3);
+    // Layer 2 (distorted by l1)
+    const l2 = fbm(causticsUV.add(l1.mul(0.4)).add(causticsTime.mul(vec2(-0.15, 0.25))), 3);
+    // Layer 3 (distorted by l2)
+    const l3 = fbm(causticsUV.add(l2.mul(0.4)).add(causticsTime.mul(vec2(0.1, -0.2))), 3);
+    // Combine and process
+    const caustics = l1.add(l2).add(l3).pow(4.0).mul(0.5).saturate();
+
     sandMaterial.colorNode = mix(color(sandDeepColor), color(sandBaseColor), noise(uv().mul(4.0))).add(caustics.mul(color(sunColor)));
     const sandGeo = new THREE.PlaneGeometry(CUBE_SIZE, CUBE_SIZE, 24, 24);
     const sandFloor = new THREE.Mesh(sandGeo, sandMaterial);
@@ -480,17 +491,9 @@ const WaterSim = () => {
     };
     window.addEventListener('resize', handleResize);
 
-    const onContextLost = (e: Event) => {
-        e.preventDefault();
-        setError("Graphics context lost. This can happen if your computer goes to sleep or is under high load.");
-        renderer.setAnimationLoop(null);
-    };
-    canvas.addEventListener('webglcontextlost', onContextLost);
-
     return () => {
         renderer.setAnimationLoop(null);
         window.removeEventListener('resize', handleResize);
-        canvas.removeEventListener('webglcontextlost', onContextLost);
         if (mountRef.current && renderer.domElement.parentNode === mountRef.current) {
           mountRef.current.removeChild(renderer.domElement);
         }
